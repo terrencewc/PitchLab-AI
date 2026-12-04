@@ -26,11 +26,49 @@ function loadDotEnv() {
 loadDotEnv();
 
 const PORT = Number(process.env.PORT) || 3000;
+const HOST = '0.0.0.0';
 const MAAS_API_KEY = (process.env.MAAS_API_KEY || '').trim();
 const MAAS_ENDPOINT = (process.env.MAAS_ENDPOINT || 'https://api.modelarts-maas.com/v2/chat/completions').trim();
 const DEFAULT_MODEL = (process.env.MAAS_MODEL || 'deepseek-v4.1-flash-1017').trim();
 const MAX_BODY_BYTES = 6 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 120000;
+
+// === 公網防刷限流設定（可在 Render 環境變數用 RATE_LIMIT_MAX 調整） ===
+const RATE_LIMIT_MAX = Number(process.env.RATE_LIMIT_MAX) || 20; // 每個 IP 每小時最多呼叫次數
+const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // 1 小時
+const ipRecord = new Map();
+
+function getClientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(req) {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const record = ipRecord.get(ip);
+
+  if (!record || now > record.resetTime) {
+    ipRecord.set(ip, { count: 1, resetTime: now + RATE_LIMIT_WINDOW_MS });
+    return { allowed: true, remaining: RATE_LIMIT_MAX - 1 };
+  }
+  if (record.count >= RATE_LIMIT_MAX) {
+    return { allowed: false, remaining: 0, retryAfterSec: Math.ceil((record.resetTime - now) / 1000) };
+  }
+  record.count += 1;
+  return { allowed: true, remaining: RATE_LIMIT_MAX - record.count };
+}
+
+// 每 30 分鐘清理一次過期 IP 紀錄，避免長期運行佔用記憶體
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, record] of ipRecord.entries()) {
+    if (now > record.resetTime) ipRecord.delete(ip);
+  }
+}, 30 * 60 * 1000).unref();
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -95,14 +133,25 @@ function postToHuaweiMaaS(endpoint, apiKey, payloadStr) {
 }
 
 function serveStatic(reqPath, res) {
-  const cleanPath = decodeURIComponent(reqPath.split('?')[0]);
+  let cleanPath = '/';
+  try {
+    cleanPath = decodeURIComponent(reqPath.split('?')[0]);
+  } catch (_) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Bad Request');
+  }
+
   const targetRel = cleanPath === '/' ? 'index.html' : cleanPath.replace(/^\/+/, '');
   const fullPath = path.resolve(ROOT_DIR, targetRel);
   const baseName = path.basename(fullPath).toLowerCase();
-  if (!fullPath.startsWith(ROOT_DIR) || baseName === '.env' || baseName === 'server.js') {
+
+  // 禁止存取專案外路徑、任何點開頭的隱藏檔（.env 等）與後端檔案
+  const blockedFiles = new Set(['server.js', 'package.json', 'package-lock.json']);
+  if (!fullPath.startsWith(ROOT_DIR) || baseName.startsWith('.') || blockedFiles.has(baseName)) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('Forbidden');
   }
+
   fs.stat(fullPath, (err, stat) => {
     if (err || !stat.isFile()) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -129,19 +178,31 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'POST' && req.url === '/api/chat') {
     if (!MAAS_API_KEY) {
-      return sendJson(res, 500, { error: '後端未設定 MAAS_API_KEY，請檢查 .env 檔案' });
+      return sendJson(res, 500, { error: '後端未設定 MAAS_API_KEY，請檢查環境變數設定' });
+    }
+
+    // 檢查 IP 限流
+    const limitCheck = checkRateLimit(req);
+    if (!limitCheck.allowed) {
+      return sendJson(res, 429, {
+        error: `請求過於頻繁（每小時限 ${RATE_LIMIT_MAX} 次），請約 ${Math.ceil(limitCheck.retryAfterSec / 60)} 分鐘後再試。`
+      });
     }
 
     const chunks = [];
     let totalBytes = 0;
     let aborted = false;
 
+    req.on('error', () => {
+      aborted = true;
+    });
+
     req.on('data', (chunk) => {
       if (aborted) return;
       totalBytes += chunk.length;
       if (totalBytes > MAX_BODY_BYTES) {
         aborted = true;
-        sendJson(res, 413, { error: '請求內容超過 2MB 上限' });
+        sendJson(res, 413, { error: '請求內容超過 6MB 上限' });
         req.destroy();
         return;
       }
@@ -161,7 +222,7 @@ const server = http.createServer((req, res) => {
         const temperature = typeof parsed.temperature === 'number' ? parsed.temperature : 0.35;
         const maxTokens = Math.min(Number(parsed.max_tokens) || 8192, 8192);
 
-        const wantFast = parsed.fastMode !== false; // 默认开启极速模式
+        const wantFast = parsed.fastMode !== false; // 預設開啟極速模式
         const buildPayload = (messages, limit, disableThinking = wantFast) => {
           const bodyObj = {
             model,
@@ -178,7 +239,7 @@ const server = http.createServer((req, res) => {
         let usedFast = wantFast;
         let result = await postToHuaweiMaaS(MAAS_ENDPOINT, MAAS_API_KEY, buildPayload(parsed.messages, maxTokens, usedFast));
 
-        // 自动兼容：若接口不支持 thinking 参数或 max_tokens 超限，自动降级重试
+        // 自動相容：若介面不支援 thinking 參數或 max_tokens 超限，自動降級重試
         if (result.statusCode === 400 && /thinking/i.test(result.body)) {
           usedFast = false;
           result = await postToHuaweiMaaS(MAAS_ENDPOINT, MAAS_API_KEY, buildPayload(parsed.messages, maxTokens, false));
@@ -223,7 +284,7 @@ const server = http.createServer((req, res) => {
           }
         } catch (_) {}
         const hasImg = parsed.messages.some(m => Array.isArray(m.content) && m.content.some(c => c.type === 'image_url'));
-      console.log(`[${new Date().toLocaleTimeString()}] POST /api/chat ${hasImg ? '[帶圖]' : '[純文]'} -> ${result.statusCode} (${Date.now() - startTime}ms) | ${diagNote}`);
+        console.log(`[${new Date().toLocaleTimeString()}] POST /api/chat ${hasImg ? '[帶圖]' : '[純文]'} -> ${result.statusCode} (${Date.now() - startTime}ms) | ${diagNote}`);
 
         return sendJson(res, result.statusCode, result.body);
       } catch (err) {
@@ -238,10 +299,11 @@ const server = http.createServer((req, res) => {
   return sendJson(res, 404, { error: 'Not Found' });
 });
 
-server.listen(PORT, () => {
+server.listen(PORT, HOST, () => {
   console.log('===============================================');
-  console.log(`✅ PitchLab 後端已啟動：http://localhost:${PORT}`);
-  console.log(`🔑 金鑰狀態：${MAAS_API_KEY ? '已載入' : '⚠️ 未設定（請檢查 .env）'}`);
+  console.log(`✅ PitchLab 後端已啟動：http://${HOST}:${PORT}`);
+  console.log(`🔑 金鑰狀態：${MAAS_API_KEY ? '已載入' : '⚠️ 未設定（請檢查環境變數）'}`);
   console.log(`🤖 預設模型：${DEFAULT_MODEL}`);
+  console.log(`🛡️ 限流保護：每 IP 每小時最多 ${RATE_LIMIT_MAX} 次`);
   console.log('===============================================');
 });
